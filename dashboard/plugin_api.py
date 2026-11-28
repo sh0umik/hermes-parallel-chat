@@ -114,6 +114,31 @@ def state(p: str = ""):
     return v
 
 
+@router.get("/owner")
+def owner(sid: str = ""):
+    """Which profile a chat belongs to, from each profile's session store (read-only). The desktop's own
+    focused-profile value falls back to the active profile while a chat loads, so the panel asks here."""
+    sid = sid.strip()
+    if not sid or len(sid) > 200:
+        raise HTTPException(400, "sid required")
+    import sqlite3
+    homes = [("default", ROOT)] + [(p.name, p) for p in sorted((ROOT / "profiles").glob("*")) if (p / "config.yaml").exists()]
+    for name, home in homes:
+        db = home / "state.db"
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            try:
+                if con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (sid,)).fetchone():
+                    return {"sid": sid, "profile": name}
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+    return {"sid": sid, "profile": None}
+
+
 @router.post("/mode")
 def mode(body: dict = Body(...), p: str = ""):
     if (p or HOST_PROFILE) != HOST_PROFILE:

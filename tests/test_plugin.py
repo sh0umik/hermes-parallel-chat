@@ -98,3 +98,18 @@ def test_on_again_applies_newer_managed_values(bot):
     assert yaml.safe_load((home / "config.yaml").read_text())["display"]["busy_input_mode"] == "queue"
     client.post("/mode", json={"on": False})
     assert yaml.safe_load((home / "config.yaml").read_text()) == original
+
+
+def test_owner_finds_the_profile_that_holds_a_chat(bot):
+    import sqlite3
+    client, home, _, root = bot
+    other = root / "profiles" / "other-bot"
+    other.mkdir(parents=True)
+    (other / "config.yaml").write_text("model: m\n")
+    con = sqlite3.connect(other / "state.db")
+    con.execute("create table sessions (id text)")
+    con.execute("insert into sessions values ('local-abc')")
+    con.commit(); con.close()
+    assert client.get("/owner", params={"sid": "local-abc"}).json()["profile"] == "other-bot"
+    assert client.get("/owner", params={"sid": "missing"}).json()["profile"] is None
+    assert client.get("/owner").status_code == 400

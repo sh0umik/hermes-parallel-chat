@@ -14,7 +14,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { useEffect, useState } from 'react'
 
 const ID = 'parallel-chat'
-const VERSION = '0.1.0'
+const VERSION = '0.1.1'
 let CTX = null
 
 // ---------------- settings ----------------
@@ -40,6 +40,33 @@ const isBusy = sid => !!busyMap()[sid]
 const errReason = e => e?.data?.reason || e?.message || String(e)
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+// The focused chat's bot. focusedSessionProfile falls back to the active (often "default") profile while a
+// chat loads, so it is never used to switch or fork. focusedSessionOwner is used when it resolves; otherwise
+// the plugin's backend looks the chat up in each profile's session store (GET /owner).
+const OWNER = host.state.focusedSessionOwner || null
+const STORED = host.state.focusedStoredSessionId || null
+const ownersAtom = atom({})        // stored sid -> { profile|null, at }
+async function lookupOwner(stored) {
+  const cur = ownersAtom.get()[stored]
+  if (cur && (cur.profile || cur.pending || Date.now() - cur.at < 5000)) return
+  ownersAtom.set({ ...ownersAtom.get(), [stored]: { ...cur, pending: true, at: Date.now() } })
+  let profile = null
+  try { profile = (await api(`/owner?sid=${encodeURIComponent(stored)}`))?.profile || null } catch { /* retry later */ }
+  ownersAtom.set({ ...ownersAtom.get(), [stored]: { profile, at: Date.now() } })
+}
+function resolveProfile(ownerValue, stored, owners, lookup = true) {
+  if (!OWNER) return ownerValue || 'default'          // older hosts: profile string only
+  if (ownerValue) return ownerValue.profile || 'default'
+  if (!stored) return null
+  const hit = owners[stored]
+  if (hit?.profile) return hit.profile
+  if (lookup) lookupOwner(stored)
+  return null
+}
+const focusedProfile = () => {
+  try { return resolveProfile((OWNER || host.state.focusedSessionProfile).get(), STORED?.get(), ownersAtom.get()) } catch { return null }
+}
+
 async function api(path, opts) {
   const r = await CTX.rest(path, opts)
   if (r && typeof r.json === 'function') { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() }
@@ -55,7 +82,7 @@ async function profileOn(profile) {
   } catch { return cur?.on || false }
 }
 async function setProfileOn(profile, on) {
-  const s = await api(`/mode?profile=${encodeURIComponent(profile)}&p=${encodeURIComponent(profile)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) })
+  const s = await api(`/mode?profile=${encodeURIComponent(profile)}&p=${encodeURIComponent(profile)}`, { method: 'POST', body: { on } })
   enabledAtom.set({ ...enabledAtom.get(), [profile]: { on: !!s.on, at: Date.now(), settings: s.settings } })
   return s
 }
@@ -207,7 +234,8 @@ async function ensureQueueMode(sid, profile) {
 // keep a fresh shadow fork for the chat you have open
 async function tick() {
   let sid, profile
-  try { sid = host.state.focusedSessionId.get(); profile = host.state.focusedSessionProfile.get() || 'default' } catch { return }
+  try { sid = host.state.focusedSessionId.get(); profile = focusedProfile() } catch { return }
+  if (!profile) return
   if (sid && !modeChecked.has(sid) && (await profileOn(profile))) await ensureQueueMode(sid, profile)
   if (!sid || isBusy(sid) || preparing.has(sid)) return
   if (shadows.has(sid) && !staleShadow.has(sid)) return
@@ -218,7 +246,8 @@ async function tick() {
 // ---------------- composer middleware ----------------
 async function middleware(draft) {
   let sid, profile
-  try { sid = host.state.focusedSessionId.get(); profile = host.state.focusedSessionProfile.get() || 'default' } catch { return draft }
+  try { sid = host.state.focusedSessionId.get(); profile = focusedProfile() } catch { return draft }
+  if (!profile) return draft
   const text = String(draft?.text || '').trim()
   if (!sid || !text) return draft
   const busy = isBusy(sid)
@@ -266,19 +295,21 @@ function ForkCard({ f }) {
 
 function Panel() {
   const sid = useValue(host.state.focusedSessionId)
-  const profile = useValue(host.state.focusedSessionProfile) || 'default'
+  const ownerValue = useValue(OWNER || host.state.focusedSessionProfile), stored = useValue(STORED || ownersAtom), owners = useValue(ownersAtom)
+  const profile = resolveProfile(ownerValue, STORED ? stored : null, owners, false)
+  useEffect(() => { if (!profile && STORED && stored) lookupOwner(stored) }, [profile, stored])
   const forks = useValue(forksAtom).filter(f => f.mainSid === sid)
   const enabled = useValue(enabledAtom)[profile]
   const cap = useValue(capAtom), summary = useValue(summaryAtom), reopen = useValue(reopenAtom)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState(null)
-  useEffect(() => { profileOn(profile) }, [profile])
+  useEffect(() => { if (profile) profileOn(profile) }, [profile])
   const on = !!enabled?.on
-  const flip = async v => { setBusy(true); setMsg(null); try { await setProfileOn(profile, v); modeChecked.clear(); reopenAtom.set(null); setMsg(v ? 'On. New chats with this bot also get the "hand long work to a background worker" rule.' : 'Off. Settings restored.') } catch (e) { setMsg(`Could not change: ${e.message || e}`) } finally { setBusy(false) } }
+  const flip = async v => { if (!profile) return; setBusy(true); setMsg(null); try { await setProfileOn(profile, v); modeChecked.clear(); reopenAtom.set(null); setMsg(v ? 'On. New chats with this bot also get the "hand long work to a background worker" rule.' : 'Off. Settings restored.') } catch (e) { setMsg(`Could not change: ${e.message || e}`) } finally { setBusy(false) } }
   return jsxs('div', { 'data-pc-panel': 'true', style: { height: '100%', overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }, children: [
     jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }, children: [
       jsx('strong', { children: 'Parallel Chat' }),
-      jsxs('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, color: C.text }, children: [jsx(Toggle, { value: on, disabled: busy, onChange: flip }), `for ${profile}`] }),
+      jsxs('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, color: C.text }, children: [jsx(Toggle, { value: on, disabled: busy || !profile, onChange: flip }), profile ? `for ${profile}` : 'finding this chat\'s bot…'] }),
       jsxs('label', { title: 'While the main chat is still working, send a short summary of each side answer into it', style: { display: 'inline-flex', alignItems: 'center', gap: 6, color: C.dim }, children: [jsx(Toggle, { value: summary, onChange: v => { summaryAtom.set(!!v); writeStored(SUMMARY_KEY, !!v) } }), 'summary to main chat'] }),
       jsxs('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, color: C.dim }, children: ['max', jsx('input', { type: 'number', min: 1, max: 6, value: cap, onChange: e => { const v = Math.max(1, Math.min(6, Number(e.target.value) || 3)); capAtom.set(v); writeStored(CAP_KEY, v) }, style: { width: 40, fontSize: 11, background: 'transparent', color: 'inherit', border: `1px solid ${C.line}`, borderRadius: 4 } }), 'at once'] }),
       forks.some(f => ['running', 'starting'].includes(f.status)) ? linkBtn('Stop all', () => stopAll(sid), { color: C.bad, marginLeft: 'auto' }) : null] }),

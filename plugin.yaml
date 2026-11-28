@@ -1,6 +1,6 @@
 name: parallel-chat
 label: Parallel Chat
-version: 0.1.0
+version: 0.1.1
 description: Message a busy bot and get an answer in parallel, with the full chat context and tools. Per-profile switch that also turns on background delegation.
 author: sh0umik
 license: MIT

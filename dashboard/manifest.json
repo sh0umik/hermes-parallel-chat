@@ -3,7 +3,7 @@
   "label": "Parallel Chat",
   "description": "Per-profile switch and settings for parallel side threads",
   "icon": "Split",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "tab": { "path": "/parallel-chat", "position": "end", "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"
