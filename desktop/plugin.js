@@ -9,12 +9,12 @@
  * Needs the profile's busy_input_mode to be "queue" (the switch sets it): in "steer" and "interrupt" mode a
  * busy send goes straight to the running turn and never reaches composer middleware.
  */
-import { atom, host, useValue, Switch, PANES_AREA, STATUSBAR_AREAS, COMPOSER_AREAS } from '@hermes/plugin-sdk'
+import { atom, host, useValue, Switch, STATUSBAR_AREAS, COMPOSER_AREAS } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { useEffect, useState } from 'react'
 
 const ID = 'parallel-chat'
-const VERSION = '0.1.1'
+const VERSION = '0.1.2'
 let CTX = null
 
 // ---------------- settings ----------------
@@ -218,6 +218,11 @@ function onGatewayEvent(e) {
 // A chat keeps the busy mode it was created with. Chats from before the switch was turned on are moved to
 // "queue" here; the composer reads the mode when a chat opens, so such a chat works after one reopen.
 const modeChecked = new Map()      // sid -> 'ok' | 'fixed' | 'checking' | retry-after timestamp
+let reopenLeft = null
+// The reopen notice clears once the user has left that chat and come back to it.
+function noteFocus() {
+  try { const cur = host.state.focusedSessionId.get(), r = reopenAtom.get(); if (r && cur !== r) reopenLeft = r; else if (r && cur === r && reopenLeft === r) { reopenAtom.set(null); reopenLeft = null } } catch { /* noop */ }
+}
 const reopenAtom = atom(null)      // sid that needs one reopen
 async function ensureQueueMode(sid, profile) {
   const seen = modeChecked.get(sid)
@@ -233,6 +238,7 @@ async function ensureQueueMode(sid, profile) {
 
 // keep a fresh shadow fork for the chat you have open
 async function tick() {
+  noteFocus()
   let sid, profile
   try { sid = host.state.focusedSessionId.get(); profile = focusedProfile() } catch { return }
   if (!profile) return
@@ -293,30 +299,53 @@ function ForkCard({ f }) {
     jsx('div', { style: { fontSize: 10, color: C.faint }, children: f.viaShadow ? 'side thread with the full chat history' : 'side thread with a text copy of the recent conversation' })] })
 }
 
-function Panel() {
+// The chat's bot, resolved the same way everywhere in the UI.
+function useFocusedBot() {
   const sid = useValue(host.state.focusedSessionId)
   const ownerValue = useValue(OWNER || host.state.focusedSessionProfile), stored = useValue(STORED || ownersAtom), owners = useValue(ownersAtom)
   const profile = resolveProfile(ownerValue, STORED ? stored : null, owners, false)
   useEffect(() => { if (!profile && STORED && stored) lookupOwner(stored) }, [profile, stored])
+  useEffect(() => { if (profile) profileOn(profile) }, [profile])
+  const on = !!useValue(enabledAtom)[profile]?.on
+  return { sid, profile, on }
+}
+
+const settingsOpenAtom = atom(false)
+
+// Composer bar button: shows on/off for this bot and opens the settings strip. Takes no chat space.
+function ParallelButton() {
+  const { profile, on } = useFocusedBot()
+  const open = useValue(settingsOpenAtom)
+  if (!profile) return null
+  return jsxs('button', { type: 'button', 'data-pc-button': on ? 'on' : 'off', title: `Parallel Chat is ${on ? 'on' : 'off'} for ${profile}. Click for settings.`, onClick: () => settingsOpenAtom.set(!open),
+    style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, padding: '2px 6px', borderRadius: 6, cursor: 'pointer', border: `1px solid ${open ? C.accent : 'transparent'}`, background: 'transparent', color: on ? C.accent : C.dim },
+    children: ['∥', on ? 'Parallel' : 'Parallel off'] })
+}
+
+// Strip above the input. Renders nothing unless settings are open, a notice is due, or this chat has side threads.
+function TopStrip() {
+  const { sid, profile, on } = useFocusedBot()
+  const open = useValue(settingsOpenAtom)
   const forks = useValue(forksAtom).filter(f => f.mainSid === sid)
-  const enabled = useValue(enabledAtom)[profile]
   const cap = useValue(capAtom), summary = useValue(summaryAtom), reopen = useValue(reopenAtom)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState(null)
-  useEffect(() => { if (profile) profileOn(profile) }, [profile])
-  const on = !!enabled?.on
-  const flip = async v => { if (!profile) return; setBusy(true); setMsg(null); try { await setProfileOn(profile, v); modeChecked.clear(); reopenAtom.set(null); setMsg(v ? 'On. New chats with this bot also get the "hand long work to a background worker" rule.' : 'Off. Settings restored.') } catch (e) { setMsg(`Could not change: ${e.message || e}`) } finally { setBusy(false) } }
-  return jsxs('div', { 'data-pc-panel': 'true', style: { height: '100%', overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }, children: [
-    jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }, children: [
+  const flip = async v => { if (!profile) return; setBusy(true); setMsg(null); try { await setProfileOn(profile, v); modeChecked.clear(); reopenAtom.set(null); setMsg(v ? 'On. Messages you send while this bot is busy now run in side threads. Type "stop" to stop everything.' : 'Off. Settings restored.') } catch (e) { setMsg(`Could not change: ${e.message || e}`) } finally { setBusy(false) } }
+  const notice = on && reopen && reopen === sid
+  if (!open && !notice && !forks.length) return null
+  const running = forks.some(f => ['running', 'starting'].includes(f.status))
+  return jsxs('div', { 'data-pc-panel': 'true', style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, padding: '6px 2px', maxHeight: 260, overflowY: 'auto' }, children: [
+    open ? jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }, children: [
       jsx('strong', { children: 'Parallel Chat' }),
       jsxs('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, color: C.text }, children: [jsx(Toggle, { value: on, disabled: busy || !profile, onChange: flip }), profile ? `for ${profile}` : 'finding this chat\'s bot…'] }),
       jsxs('label', { title: 'While the main chat is still working, send a short summary of each side answer into it', style: { display: 'inline-flex', alignItems: 'center', gap: 6, color: C.dim }, children: [jsx(Toggle, { value: summary, onChange: v => { summaryAtom.set(!!v); writeStored(SUMMARY_KEY, !!v) } }), 'summary to main chat'] }),
       jsxs('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, color: C.dim }, children: ['max', jsx('input', { type: 'number', min: 1, max: 6, value: cap, onChange: e => { const v = Math.max(1, Math.min(6, Number(e.target.value) || 3)); capAtom.set(v); writeStored(CAP_KEY, v) }, style: { width: 40, fontSize: 11, background: 'transparent', color: 'inherit', border: `1px solid ${C.line}`, borderRadius: 4 } }), 'at once'] }),
-      forks.some(f => ['running', 'starting'].includes(f.status)) ? linkBtn('Stop all', () => stopAll(sid), { color: C.bad, marginLeft: 'auto' }) : null] }),
-    msg ? jsx('div', { style: { color: C.dim }, children: msg }) : null,
-    on && reopen && reopen === sid ? jsx('div', { style: { color: C.warn }, children: 'This chat was started before Parallel Chat was on. Open another chat and come back once to apply it here.' }) : null,
-    !on ? jsx('div', { style: { color: C.dim }, children: 'Off for this bot. Turn it on to send messages while the bot is busy and get answers in parallel.' }) : null,
-    on && !forks.length ? jsx('div', { style: { color: C.dim }, children: 'Send a message while the bot is working: it runs here at once, with the chat history and tools. Type "stop" to stop everything.' }) : null,
+      linkBtn('Close', () => settingsOpenAtom.set(false), { marginLeft: 'auto', color: C.dim })] }) : null,
+    open && msg ? jsx('div', { style: { color: C.dim }, children: msg }) : null,
+    notice ? jsx('div', { style: { color: C.warn }, children: 'This chat was started before Parallel Chat was on. Open another chat and come back once to apply it here.' }) : null,
+    forks.length ? jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, color: C.dim, fontSize: 11 }, children: [`Side threads (${forks.length})`,
+      running ? linkBtn('Stop all', () => stopAll(sid), { color: C.bad }) : null,
+      linkBtn('Clear', () => forksAtom.set(forksAtom.get().filter(f => f.mainSid !== sid || ['running', 'starting', 'stopping'].includes(f.status))), { color: C.dim })] }) : null,
     ...forks.map(f => jsx(ForkCard, { f }, f.id))] })
 }
 
@@ -343,10 +372,12 @@ export default {
         .map(({ id, mainSid, question, status, started, ended, merged, keptHere }) => ({ id, mainSid, question, status, started, ended, merged: !!merged, keptHere: !!keptHere }))
     })
     ctx.onEvent('*', onGatewayEvent)
+    try { const un = host.state.focusedSessionId.listen?.(() => noteFocus()); if (typeof un === 'function' && ctx.onDispose) ctx.onDispose(un) } catch { /* tick() covers it */ }
     ctx.setInterval(() => { tick() }, 4000)
     ctx.registerMany([
       { id: 'middleware', area: COMPOSER_AREAS.middleware, data: { handler: middleware } },
-      { id: 'panel', area: PANES_AREA, title: 'Parallel Chat', data: { placement: 'bottom', dock: { pane: 'workspace', pos: 'bottom' }, height: '240px' }, render: () => jsx(Panel, {}) },
+      { id: 'strip', area: COMPOSER_AREAS.top, order: 40, title: 'Parallel Chat', render: () => jsx(TopStrip, {}) },
+      { id: 'button', area: COMPOSER_AREAS.actions, order: 40, title: 'Parallel Chat', render: () => jsx(ParallelButton, {}) },
       { id: 'chip', area: STATUSBAR_AREAS.right, order: 65, title: 'Parallel Chat', render: () => jsx(Chip, {}) }
     ])
   }
