@@ -1,9 +1,9 @@
 {
   "name": "parallel-chat",
   "label": "Parallel Chat",
-  "description": "Per-profile switch and settings for parallel side threads",
+  "description": "Per-profile switch and settings for background work that reports back into the same chat",
   "icon": "Split",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "tab": { "path": "/parallel-chat", "position": "end", "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"

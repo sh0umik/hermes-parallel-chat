@@ -74,7 +74,8 @@ def test_prompt_section_only_for_profiles_that_are_on(bot, monkeypatch):
     hooks = load("pc_hooks", "__init__.py")
     assert hooks.section({"profile_name": "demo-bot"}) == ""
     client.post("/mode", json={"on": True})
-    assert "Parallel work" in hooks.section({"profile_name": "demo-bot"})
+    assert "Parallel Chat" in hooks.section({"profile_name": "demo-bot"})
+    assert hooks.section({"profile_name": "demo-bot", "platform": "cron"}) == ""
     assert hooks.section({"profile_name": "default"}) == ""
     assert hooks.section({"profile_name": "../etc"}) == ""
     seen = {}
@@ -83,8 +84,13 @@ def test_prompt_section_only_for_profiles_that_are_on(bot, monkeypatch):
         def register_system_prompt_section(self, sid, fn, **kw):
             seen.update(id=sid, kw=kw)
 
+        def register_hook(self, name, fn):
+            seen["hook"] = name
+
     hooks.register(Ctx())
     assert seen["id"] == "parallel-chat.rules" and seen["kw"]["max_chars"] <= 4000
+    assert seen["hook"] == "pre_tool_call"
+    assert len(hooks.RULE) <= seen["kw"]["max_chars"]
 
 
 def test_on_again_applies_newer_managed_values(bot):
@@ -113,3 +119,78 @@ def test_owner_finds_the_profile_that_holds_a_chat(bot):
     assert client.get("/owner", params={"sid": "local-abc"}).json()["profile"] == "other-bot"
     assert client.get("/owner", params={"sid": "missing"}).json()["profile"] is None
     assert client.get("/owner").status_code == 400
+
+
+def _chat_db(home, sid="local-main", source="desktop", model_config="{}", messages=()):
+    import sqlite3
+    con = sqlite3.connect(home / "state.db")
+    con.execute("create table if not exists sessions (id text, source text, model_config text)")
+    con.execute("create table if not exists messages (id integer primary key, session_id text, role text, "
+                "content text, active integer default 1, display_metadata text)")
+    con.execute("insert into sessions values (?, ?, ?)", (sid, source, model_config))
+    for role, content in messages:
+        con.execute("insert into messages (session_id, role, content) values (?, ?, ?)", (sid, role, content))
+    con.commit(); con.close()
+
+
+@pytest.fixture()
+def hooks_on(bot, monkeypatch):
+    client, home, _, root = bot
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    client.post("/mode", json={"on": True})
+    return load("pc_hooks2", "__init__.py"), client, home
+
+
+def test_delegate_task_gets_the_chat_transcript(hooks_on):
+    hooks, _, home = hooks_on
+    _chat_db(home, messages=[
+        ("user", "research coffee shops in Dhaka"), ("assistant", "On it."),
+        ("tool", "ignored tool output"),
+        ("user", json.dumps([{"type": "text", "text": "now make a logo"}, {"type": "image_url", "image_url": {"url": "/tmp/ref.png"}}])),
+    ])
+    r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "make a logo", "context": "brand: Brew"}]},
+                            session_id="local-main")
+    assert r["action"] == "modify"
+    ctx = r["args"]["tasks"][0]["context"]
+    assert ctx.startswith("brand: Brew") and "MEDIA:/absolute/path" in ctx
+    assert ctx.index("research coffee shops") < ctx.index("now make a logo") and "[image: /tmp/ref.png]" in ctx
+    assert "ignored tool output" not in ctx
+    assert r["args"]["tasks"][0]["goal"] == "make a logo"
+    # control actions and legacy single-goal shape
+    assert hooks.pre_tool_call(tool_name="delegate_task", args={"action": "list"}, session_id="local-main") is None
+    legacy = hooks.pre_tool_call(tool_name="delegate_task", args={"goal": "x"}, session_id="local-main")
+    assert "now make a logo" in legacy["args"]["context"]
+
+
+def test_main_chat_heavy_tools_are_handed_off(hooks_on):
+    hooks, client, home = hooks_on
+    _chat_db(home)
+    blocked = hooks.pre_tool_call(tool_name="web_search", args={"query": "x"}, session_id="local-main")
+    assert blocked["action"] == "block" and "delegate_task" in blocked["message"]
+    assert hooks.pre_tool_call(tool_name="memory", args={}, session_id="local-main") is None
+    assert hooks.pre_tool_call(tool_name="clarify", args={}, session_id="local-main") is None
+    client.post("/strict", json={"strict": False})
+    assert hooks.pre_tool_call(tool_name="web_search", args={}, session_id="local-main") is None
+    assert client.get("/state").json()["strict"] is False
+
+
+def test_workers_cron_and_other_bots_are_untouched(hooks_on):
+    hooks, client, home = hooks_on
+    _chat_db(home, sid="child-1", model_config='{"_delegate_from": "local-main"}')
+    _chat_db(home, sid="cron-1", source="cron")
+    for sid in ("child-1", "cron-1", "unknown-sid", ""):
+        assert hooks.pre_tool_call(tool_name="web_search", args={}, session_id=sid) is None
+    client.post("/mode", json={"on": False})
+    _chat_db(home, sid="local-2")
+    assert hooks.pre_tool_call(tool_name="web_search", args={}, session_id="local-2") is None
+
+
+def test_stopped_work_is_not_restarted(hooks_on):
+    hooks, _, home = hooks_on
+    notice = "[ASYNC DELEGATION BATCH INTERRUPTED — deleg_1] A background fan-out unit ... act on these or re-dispatch"
+    _chat_db(home, messages=[("user", "write a report"), ("assistant", "On it."), ("user", notice)])
+    r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "write a report"}]}, session_id="local-main")
+    assert r["action"] == "block" and "stopped" in r["message"]
+    _chat_db(home, sid="local-b", messages=[("user", notice), ("assistant", "Stopped."), ("user", "ok, now do it again please")])
+    r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "write a report"}]}, session_id="local-b")
+    assert r["action"] == "modify"

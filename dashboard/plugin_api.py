@@ -1,9 +1,11 @@
 """HTTP API for Parallel Chat: /api/plugins/parallel-chat/...
 
-GET  /state?p=<profile>   whether the switch is on, and the four settings it manages
-POST /mode?profile=<name> {"on": true|false}
-     on:  remembers the current values, then sets them for parallel work
+GET  /state?p=<profile>     whether the switch is on, the settings it manages, and "strict"
+POST /mode?profile=<name>   {"on": true|false}
+     on:  remembers the current values, then sets them for background work
      off: restores exactly what was there before
+POST /strict?profile=<name> {"strict": true|false}
+     strict (default): the main chat may not run heavy tools itself; it hands them to a worker
 Writes act only on the profile whose plugin host serves the request (Hermes routes
 ``?profile=<name>`` there) and go through Hermes' own config writers.
 """
@@ -34,8 +36,8 @@ STATE = "parallel_chat.json"
 MANAGED = [
     (("delegation", "gateway_mode"), "background"),
     (("delegation", "independent_completions"), True),
-    # "queue" is the only mode whose busy sends reach the desktop composer middleware; steer/interrupt
-    # hand them to the running turn first.
+    # A message sent while the bot is showing a worker's result waits a few seconds for that short turn
+    # instead of interrupting it (interrupt) or being folded into it (steer).
     (("display", "busy_input_mode"), "queue"),
 ]
 _MISSING = {"__missing__": True}
@@ -91,6 +93,7 @@ def _view(cfg, st, profile):
     blocked = set((cfg.get("agent") or {}).get("disabled_toolsets") or [])
     return {
         "profile": profile, "on": bool(st.get("on")), "since": st.get("since"),
+        "strict": st.get("strict", True) is not False,
         "editable": profile == HOST_PROFILE,
         "settings": {
             "delegation_toolset": "delegation" not in blocked,
@@ -150,7 +153,7 @@ def mode(body: dict = Body(...), p: str = ""):
     agent = cfg.setdefault("agent", {})
     blocked = list(agent.get("disabled_toolsets") or [])
     if want and not st.get("on"):
-        st = {"on": True, "since": time.time(),
+        st = {"on": True, "since": time.time(), "strict": st.get("strict", True) is not False,
               "previous": {".".join(path): _get(cfg, path) for path, _ in MANAGED},
               "previous_delegation_blocked": "delegation" in blocked}
         for path, value in MANAGED:
@@ -162,7 +165,7 @@ def mode(body: dict = Body(...), p: str = ""):
             _set(cfg, path, prev.get(".".join(path), _MISSING))
         if st.get("previous_delegation_blocked") and "delegation" not in blocked:
             agent["disabled_toolsets"] = blocked + ["delegation"]
-        st = {"on": False, "since": time.time()}
+        st = {"on": False, "since": time.time(), "strict": st.get("strict", True) is not False}
     elif want and any(_get(cfg, path) != value for path, value in MANAGED):
         # Already on, but a newer plugin version manages a different value: apply it, keep "previous".
         for path, value in MANAGED:
@@ -173,3 +176,14 @@ def mode(body: dict = Body(...), p: str = ""):
     (HOME_ENV / "cache").mkdir(parents=True, exist_ok=True)
     (HOME_ENV / "cache" / STATE).write_text(json.dumps(st))
     return {"ok": True, "changed": True, **state(HOST_PROFILE)}
+
+
+@router.post("/strict")
+def strict(body: dict = Body(...), p: str = ""):
+    if (p or HOST_PROFILE) != HOST_PROFILE:
+        raise HTTPException(409, f"Send this request with ?profile={p} so Hermes routes it to that profile")
+    st = _read_state(HOME_ENV)
+    st["strict"] = bool(body.get("strict", True))
+    (HOME_ENV / "cache").mkdir(parents=True, exist_ok=True)
+    (HOME_ENV / "cache" / STATE).write_text(json.dumps(st))
+    return {"ok": True, **state(HOST_PROFILE)}

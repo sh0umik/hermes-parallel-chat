@@ -1,19 +1,16 @@
-# Parallel Chat for Hermes Agent
+# Parallel Chat for Hermes
 
-Message a bot while it is busy and get an answer right away, in parallel, with the full chat history and the bot's tools. Type **stop** to stop the main turn and every side thread at once.
+Chat with a Hermes bot the way you chat with Grok: keep sending messages, every task runs in the background, and each result comes back into **the same chat** when it is ready, images and files included.
 
-Without this plugin, a message sent to a busy bot waits for the current turn, interrupts it, or is pushed into it. With Parallel Chat on, the message runs at once in a hidden side thread. The answer appears in a strip just above the input. While the main turn is still working, a short summary is also passed into it, so the bot knows what you asked.
+Example: ask for market research, then ask for a logo right away. The bot says "On it" to each. The logo shows up in the chat as soon as it is made while the research is still running, and the research table follows when it is done. No side panels, no extra threads.
 
-![A side question answered while the main chat is still searching](docs/images/side-thread.png)
+![A logo and a research table arriving in the same chat](docs/images/same-chat.png)
 
-## What you get
-
-- **Automatic.** Just type and press Enter while the bot is working. No `/btw`, no mode to pick.
-- **Full context.** The side thread is a copy of the chat made after the last turn, with every message and tool result.
-- **Tools.** Side threads use the same tools, MCP servers and skills as the bot.
-- **Stop.** Typing `stop` (also `stop all`, `halt`, `cancel all`) interrupts the main turn and all its side threads, usually within about a second.
-- **One switch per bot.** Turning the plugin on for a bot sets the few Hermes settings that parallel work needs. Turning it off puts the old values back exactly.
-- **Background workers.** Bots with the switch on are told to hand long jobs to a background worker (`delegate_task`) and reply right away, so they stay free for your next message.
+- **Same chat.** Results are posted into the chat you are in, as the bot's reply. Images and files show inline (`MEDIA:` lines).
+- **Full context.** Every background worker gets the chat transcript (the last ~12,000 characters of user and bot messages), not only a one-line task.
+- **Never blocked.** The bot hands any work that needs tools to a worker and answers in one line, so it is free for your next message within seconds.
+- **Stop.** Type `stop` (also `stop all`, `halt`, `cancel all`) to end the current turn and every background task of the chat. A stopped task is not restarted.
+- **One switch per bot.** Turning it on sets the few Hermes settings it needs; turning it off puts the old values back exactly.
 
 ## Install
 
@@ -29,53 +26,51 @@ Hermes loads plugins per profile. Install and enable it in every profile you wan
 hermes -p my-bot plugins install sh0umik/hermes-parallel-chat --enable
 ```
 
-Restart the gateway so the API route and the system prompt rule load. In Hermes Desktop or the web panel, turn on the plugin's desktop half under **Capabilities → Plugins**, then run **⌘K → Reload desktop plugins**.
+Restart the gateway so the API route, the system prompt rule and the tool hook load. In Hermes Desktop or the web panel, turn on the plugin's desktop half under **Capabilities → Plugins**, then run **⌘K → Reload desktop plugins**.
 
 ## Turn it on for a bot
 
-Open a chat with the bot and click **∥ Parallel** in the composer bar (next to the model picker). A settings row opens above the input. Flip the switch. You can also:
+Open a chat with the bot and click **∥ Parallel** in the composer bar (next to the model picker). A settings row opens above the input. Flip the switch, then **start a new chat**: the rule is part of the system prompt, which Hermes fixes when a chat starts.
 
-- turn **summary to main chat** off, so side answers stay above the input only
-- set **max at once** (default 3); extra messages over the cap wait in the normal queue
+![Settings row above the input](docs/images/settings.png)
+
+**Always hand off** (on by default): the main chat may not run heavy tools itself (search, browser, terminal, files, image generation…); if it tries, it is told to give the work to a worker. Turn it off to let the bot do quick tool calls itself, at the cost of being busy during them.
 
 The switch changes these settings in that bot's `config.yaml` and remembers the old values:
 
 | Setting | Set to | Why |
 |---|---|---|
-| `display.busy_input_mode` | `queue` | The only mode whose busy sends reach the plugin; `steer` and `interrupt` hand them to the running turn first |
-| `delegation.gateway_mode` | `background` | Background workers report back on their own |
-| `delegation.independent_completions` | `true` | Each worker's result arrives as it finishes |
-| `agent.disabled_toolsets` | removes `delegation` | So the bot can start background workers |
+| `delegation.gateway_mode` | `background` | Workers run in the background and report back on their own |
+| `delegation.independent_completions` | `true` | Each worker's result arrives as soon as it finishes, not when all are done |
+| `display.busy_input_mode` | `queue` | A message sent while the bot is posting a result waits a few seconds instead of interrupting it |
+| `agent.disabled_toolsets` | removes `delegation` | So the bot can start workers |
 
-![Settings row above the input](docs/images/settings.png)
+While tasks run, the status bar shows **∥ N working**. Hermes' own subagent bar above the input lists them too, with their live progress.
 
-The settings row and side-thread answers take space only while they are open or have something to show, so the chat thread keeps its height.
-
-If [Capability Monitor](https://github.com/sh0umik/hermes-capability-monitor) 0.2.1 or newer is installed, its bot page shows the same switch and the recent side threads.
-
-![Capability Monitor's Parallel Chat section](docs/images/capability-monitor.png)
+If [Capability Monitor](https://github.com/sh0umik/hermes-capability-monitor) 0.2.1 or newer is installed, its bot page shows the same switch.
 
 ## How it works
 
-1. **Shadow fork.** After each turn, once Hermes allows it, the plugin forks the chat with `session.branch_whole` and hides the fork from the sidebar. Hermes refuses to fork a chat mid-turn, so the fork is made in advance.
-2. **Busy send.** In `queue` mode, a message sent while the chat is busy passes through the composer middleware. The plugin cancels the normal send and submits your message to the ready fork with a short note: answer only this message, don't redo the main task, ask before any external action.
-3. **No fork ready yet** (for example, within ~25 seconds of the previous turn ending): the plugin starts a new hidden chat with the bot and includes a text copy of the recent conversation.
-4. **Summary back.** When a side thread finishes and the main chat is inside a tool call, the plugin steers a short summary (your question and up to 500 characters of the answer) into it. A steer that arrives while the bot writes its final text would become an extra turn, so in that case the answer stays above the input only.
-5. **Stop.** `session.interrupt` on the main chat and every side thread.
+1. **Dispatch.** Bots with the switch on get a short rule in their system prompt: anything that needs tools goes to a background worker (`delegate_task`), the reply is one line, and the turn ends.
+2. **Context.** A `pre_tool_call` hook adds the chat transcript and a short worker note ("your answer goes to the user as written; end with `MEDIA:/path` for files") to the `context` of every worker the main chat starts.
+3. **Hand-off.** The same hook refuses heavy tools in the main chat (when "always hand off" is on) with a message telling the bot to delegate instead. Workers, cron jobs and other bots are not affected.
+4. **Delivery.** Hermes posts each finished worker into the chat (`independent_completions`). The bot's next turn shows the result in full, copying image and file lines so they render.
+5. **Stop.** The desktop half interrupts the turn (`session.interrupt`) and each worker of the chat (`subagent.list` / `subagent.interrupt`). If the turn that follows was started by an "interrupted" notice, the hook refuses to dispatch that work again.
 
 | Part | File | Job |
 |---|---|---|
-| Rule | `__init__.py` | Adds the "hand long work to a background worker" rule to new sessions of bots with the switch on |
-| API | `dashboard/plugin_api.py` | `GET /state`, `POST /mode` under `/api/plugins/parallel-chat/` |
-| UI | `desktop/plugin.js` | Composer middleware, shadow forks, composer-bar button, strip above the input and status chip, using the Desktop plugin SDK only |
+| Rule and hook | `__init__.py` | System prompt rule; `pre_tool_call` hook (transcript into workers, hand-off, no restart after stop) |
+| API | `dashboard/plugin_api.py` | `GET /state`, `POST /mode`, `POST /strict`, `GET /owner` under `/api/plugins/parallel-chat/` |
+| UI | `desktop/plugin.js` | Composer-bar button, settings row, `stop` word, "N working" chip, using the Desktop plugin SDK only |
 
 ## Limits
 
-- **Desktop and web panel only.** Telegram, Discord and other messaging gateways don't run desktop plugins, so they keep Hermes' normal busy behaviour.
-- **Chats started before the switch was on** keep their old busy mode. The plugin moves them to `queue` when you open them; reopen such a chat once (open another chat, then come back) for it to apply. The notice disappears when you come back.
-- **Messages with attachments and slash commands** keep Hermes' normal behaviour.
-- **Cost.** Each side question is a full model call over the chat history. Prompt caching covers much of it (about 57% cache reads in our test), but long chats cost more per question.
-- **Side threads are hidden, not deleted.** They stay resumable by the bot's owner, like any hidden session.
+- **Results that arrive back to back fold together.** Hermes Desktop treats background results as part of the reply to your last message. Each result shows as the newest reply when it arrives; if a second one lands before you write again, the first moves into the "Worked for …" fold above it (one click to open). This is Hermes' own layout and a plugin can't change it.
+- **The model has to follow the rule.** With "always hand off" on, the bot can't do heavy work itself, but it still decides how to word the task. Faster models dispatch faster: in our test (Gemini 3.8 Flash, medium reasoning) the bot took 15–30 seconds to dispatch, and a message sent meanwhile waited in the queue.
+- **Image generation needs an image backend.** The plugin passes images through; it doesn't generate them. Set up an `image_gen` provider in Hermes (FAL, OpenAI, Nous subscription, …) for "make a logo" to produce a picture. Without one, workers can still make SVG files.
+- **Desktop and web panel for `stop` and the indicator.** On Telegram, Discord and other gateways the rule and hook also apply, and Hermes posts background results back into that chat (tested on the desktop only), but `stop` is just a message to the bot.
+- **New chats only.** Chats started before the switch was on keep their old system prompt. Start a new chat after turning it on.
+- **Cost.** Each worker is a separate model run and gets up to ~12,000 characters of transcript.
 
 ## For other plugins
 
@@ -83,16 +78,21 @@ The desktop half publishes a small read-only bridge:
 
 ```js
 const pc = globalThis.hermesParallelChat   // undefined when Parallel Chat is not installed
-await pc.state('my-bot')                   // { on, settings, … }
+await pc.state('my-bot')                   // { on, strict, settings, … }
 await pc.setOn('my-bot', true)             // same as the switch
-pc.forks('my-bot')                         // [{ id, question, status, started, ended, merged, keptHere }]
+pc.workers()                               // [{ id, sid, goal, at }] background tasks seen by this window
+pc.forks()                                 // always [] since 0.2 (side threads were removed)
 ```
 
 ## What it reads and writes
 
-- **Reads:** the bot's `config.yaml`; chat history through the gateway (`session.history`) only to build the fallback context.
-- **Writes:** the four settings above, through Hermes' own config writers, and `cache/parallel_chat.json` (on/off, when, and the previous values). Side threads are normal Hermes sessions, marked hidden.
+- **Reads:** the bot's `config.yaml`; each profile's `state.db`, read-only, to find which bot a chat belongs to and to copy the chat's user and assistant messages into workers it starts.
+- **Writes:** the four settings above, through Hermes' own config writers, and `cache/parallel_chat.json` (on/off, strict, when, and the previous values).
 - **No network calls of its own, no credentials, no shell commands, no telemetry.**
+
+## Upgrading from 0.1
+
+0.1 answered busy messages in hidden side threads shown above the input. 0.2 removes them: everything runs as Hermes background workers and lands in the chat itself. Hidden side threads made by 0.1 stay as hidden sessions; delete them from the sessions list if you don't need them.
 
 ## Develop
 
@@ -101,7 +101,7 @@ python -m venv .venv && .venv/bin/pip install fastapi httpx pyyaml pytest
 .venv/bin/pytest tests
 ```
 
-`research/` has the step 1 report: what the plugin SDK and gateway allow, measured on a live Hermes 0.23.4.
+`research/` has the 0.1 step 1 report: what the plugin SDK and gateway allow, measured on a live Hermes 0.23.4.
 
 ## License
 

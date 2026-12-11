@@ -1,10 +1,10 @@
 name: parallel-chat
 label: Parallel Chat
-version: 0.1.2
-description: Message a busy bot and get an answer in parallel, with the full chat context and tools. Per-profile switch that also turns on background delegation.
+version: 0.2.0
+description: Grok-style chat. Keep sending messages; each task runs in the background with the full chat context, and every result (images and files too) comes back into the same chat. Per-profile switch.
 author: sh0umik
 license: MIT
 homepage: https://github.com/sh0umik/hermes-parallel-chat
 requires_hermes: ">=0.23.4"
 provides_tools: []
-provides_hooks: []
+provides_hooks: [pre_tool_call]
