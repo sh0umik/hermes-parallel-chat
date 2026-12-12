@@ -36,9 +36,9 @@ STATE = "parallel_chat.json"
 MANAGED = [
     (("delegation", "gateway_mode"), "background"),
     (("delegation", "independent_completions"), True),
-    # A message sent while the bot is showing a worker's result waits a few seconds for that short turn
-    # instead of interrupting it (interrupt) or being folded into it (steer).
-    (("display", "busy_input_mode"), "queue"),
+    # A message sent while the bot is busy reaches it at once, as an extra user message inside the running
+    # turn (steer). Never "interrupt": a hard interrupt also stops this chat's background workers.
+    (("display", "busy_input_mode"), "steer"),
 ]
 _MISSING = {"__missing__": True}
 

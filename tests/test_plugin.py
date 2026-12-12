@@ -48,7 +48,7 @@ def test_on_sets_the_four_settings(bot):
     assert "delegation" not in cfg["agent"]["disabled_toolsets"] and "terminal" in cfg["agent"]["disabled_toolsets"]
     assert cfg["delegation"]["gateway_mode"] == "background"
     assert cfg["delegation"]["independent_completions"] is True
-    assert cfg["display"]["busy_input_mode"] == "queue"
+    assert cfg["display"]["busy_input_mode"] == "steer"
     s = client.get("/state").json()
     assert s["on"] and s["settings"]["delegation_toolset"] is True
 
@@ -85,11 +85,11 @@ def test_prompt_section_only_for_profiles_that_are_on(bot, monkeypatch):
             seen.update(id=sid, kw=kw)
 
         def register_hook(self, name, fn):
-            seen["hook"] = name
+            seen.setdefault("hooks", []).append(name)
 
     hooks.register(Ctx())
     assert seen["id"] == "parallel-chat.rules" and seen["kw"]["max_chars"] <= 4000
-    assert seen["hook"] == "pre_tool_call"
+    assert seen["hooks"] == ["pre_tool_call", "pre_llm_call", "post_llm_call"]
     assert len(hooks.RULE) <= seen["kw"]["max_chars"]
 
 
@@ -97,11 +97,11 @@ def test_on_again_applies_newer_managed_values(bot):
     client, home, original, _ = bot
     client.post("/mode", json={"on": True})
     cfg = yaml.safe_load((home / "config.yaml").read_text())
-    cfg["display"]["busy_input_mode"] = "steer"  # what v0.1 pre-releases set
+    cfg["display"]["busy_input_mode"] = "queue"  # what v0.1 and v0.2 set
     (home / "config.yaml").write_text(yaml.safe_dump(cfg))
     r = client.post("/mode", json={"on": True}).json()
     assert r["changed"]
-    assert yaml.safe_load((home / "config.yaml").read_text())["display"]["busy_input_mode"] == "queue"
+    assert yaml.safe_load((home / "config.yaml").read_text())["display"]["busy_input_mode"] == "steer"
     client.post("/mode", json={"on": False})
     assert yaml.safe_load((home / "config.yaml").read_text()) == original
 
@@ -194,3 +194,76 @@ def test_stopped_work_is_not_restarted(hooks_on):
     _chat_db(home, sid="local-b", messages=[("user", notice), ("assistant", "Stopped."), ("user", "ok, now do it again please")])
     r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "write a report"}]}, session_id="local-b")
     assert r["action"] == "modify"
+
+
+def _fake_registry(monkeypatch, records):
+    import threading
+    reg = types.ModuleType("tools.delegate_tool_registry")
+    reg._active_subagents_lock = threading.Lock()
+    reg._active_subagents = {r["subagent_id"]: r for r in records}
+    pkg = types.ModuleType("tools")
+    pkg.delegate_tool_registry = reg
+    monkeypatch.setitem(sys.modules, "tools", pkg)
+    monkeypatch.setitem(sys.modules, "tools.delegate_tool_registry", reg)
+
+
+def test_each_turn_lists_this_chats_running_tasks(hooks_on, monkeypatch):
+    import time
+    hooks, _, home = hooks_on
+    _chat_db(home)
+    _chat_db(home, sid="child-1", model_config='{"_delegate_from": "local-main"}')
+    now = time.time()
+    _fake_registry(monkeypatch, [
+        {"subagent_id": "sa_research", "owner_agent_session_id": "local-main", "depth": 0, "parent_id": None,
+         "goal": "Research why the dropdown fails", "started_at": now - 95, "tool_count": 7,
+         "last_tool": "browser_click", "status": "running"},
+        {"subagent_id": "sa_grandchild", "owner_agent_session_id": "local-main", "depth": 1, "parent_id": "sa_research",
+         "goal": "sub step", "started_at": now, "status": "running"},
+        {"subagent_id": "sa_other", "owner_agent_session_id": "someone-else", "depth": 0,
+         "goal": "not ours", "started_at": now, "status": "running"},
+    ])
+    note = hooks.pre_llm_call(session_id="local-main", platform="desktop")["context"]
+    assert "subagent_id=sa_research" in note and "1m 35s" in note and "7 steps" in note and "browser_click" in note
+    assert "sa_grandchild" not in note and "sa_other" not in note
+    assert hooks.pre_llm_call(session_id="child-1") is None        # workers get no note
+    assert hooks.pre_llm_call(session_id="local-main", platform="cron") is None
+    _fake_registry(monkeypatch, [])
+    assert hooks.pre_llm_call(session_id="local-main") is None     # nothing running: nothing added
+
+
+def test_steer_and_stop_pass_through(hooks_on):
+    hooks, _, home = hooks_on
+    _chat_db(home)
+    for action in ("steer", "stop", "list"):
+        args = {"action": action, "subagent_id": "sa_1", "message": "also cover the other fields"}
+        assert hooks.pre_tool_call(tool_name="delegate_task", args=args, session_id="local-main") is None
+
+
+def test_a_mid_turn_message_the_bot_skipped_runs_as_its_own_turn(hooks_on, monkeypatch):
+    hooks, _, home = hooks_on
+    _chat_db(home)
+    marker = ("[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; "
+              "not tool output and not a new delivery when replayed from conversation history]")
+    turn = [
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": "On it."},
+        {"role": "user", "content": "not just Dhaka, include Chittagong too"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+        {"role": "tool", "content": "{\"status\": \"steered\"}"},
+        {"role": "user", "content": f"{marker}\nAlso make a logo.\n[/OUT-OF-BAND USER MESSAGE]", "display_kind": "steer"},
+        {"role": "assistant", "content": "Added Chittagong."},
+    ]
+    assert hooks.unhandled_steers(turn) == ["Also make a logo."]
+    handled = turn[:-1] + [{"role": "assistant", "content": "", "tool_calls": [{"id": "2"}]},
+                           {"role": "tool", "content": "{}"}, {"role": "assistant", "content": "On it: logo."}]
+    assert hooks.unhandled_steers(handled) == []
+
+    class Agent:
+        session_id = "local-main"
+        def __init__(self): self.sent = []
+        def steer(self, text): self.sent.append(text); return True
+    agent = Agent()
+    monkeypatch.setattr(hooks, "_live_agent", lambda sid: agent)
+    hooks.post_llm_call(session_id="local-main", conversation_history=turn)
+    hooks.post_llm_call(session_id="local-main", conversation_history=turn)   # never twice
+    assert agent.sent == ["Also make a logo."]

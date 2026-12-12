@@ -10,6 +10,9 @@ When the switch is on for a profile (state file written by dashboard/plugin_api.
   knows the whole conversation, not only the one-line goal.
 * The same hook keeps the main chat from running heavy tools itself (it is told to hand the work to a
   worker instead), so it never sits busy while new messages wait. Workers are not affected.
+* A ``pre_llm_call`` hook adds a short list of this chat's running workers to each turn, so the bot can
+  tell a follow-up ("not just X") from a new job and steer, replace or stop the right worker. New
+  messages reach a busy chat at once (busy mode ``steer``), never waiting for the bot's turn to end.
 """
 import json
 import logging
@@ -25,19 +28,30 @@ STATE = "parallel_chat.json"
 
 RULE = (
     "## Parallel Chat (background mode is on)\n"
-    "The user keeps sending messages while work runs, so this chat must stay free. You dispatch; workers do.\n"
-    "- A request that needs tools (search, browsing, files, code, image or video generation, long writing): "
-    "call delegate_task at once with a precise, self-contained goal. The chat transcript is attached to the "
-    "worker automatically; put anything else it needs in context, and user images in images. Several "
-    "independent requests: one task each, in one call. Then reply in one short line (\"On it: making the "
-    "logo.\") and end your turn. Never wait for, poll or repeat a running worker.\n"
-    "- Chat, opinions and things you already know: answer directly.\n"
-    "- When a worker's result arrives in this chat, give it to the user in full as your reply, saying which "
-    "request it answers. Do not open or re-check its files. Copy every MEDIA:/path line and link exactly, each "
-    "on its own line, so images and files show here.\n"
-    "- A worker reported as interrupted was stopped by the user: never restart it; say in one line that it "
-    "stopped and show any partial result.\n"
-    "- If the user says stop, stop the running workers (delegate_task action=list, then action=stop)."
+    "You dispatch; background workers (delegate_task) do anything that needs tools. The user may write at any "
+    "time, even mid-turn. When tasks are running, a note under the user's message lists them. For each user "
+    "message pick one move:\n"
+    "1. Chat, opinions, things you know: answer directly.\n"
+    "2. A new, separate job: delegate_task with a precise, self-contained goal (the chat transcript is attached "
+    "automatically; user images go in images). Reply in one short line (\"On it: the logo.\").\n"
+    "3. Adds to, narrows, widens or corrects a running task (\"also…\", \"not just X\", \"use Y instead of Z "
+    "for this part\", or makes no sense on its own): delegate_task action=steer, subagent_id of that task, "
+    "message = the change as a clear instruction. Reply \"Added to <task>: …\". Never start a second task "
+    "for it.\n"
+    "4. Changes direction so the running task's work is wasted: action=stop on it, then one new task with the "
+    "old goal plus the change. Reply \"Switched: …\".\n"
+    "5. Stop or cancel: action=stop on the task(s) meant, all if unclear. Reply \"Stopped.\" A stop ends only "
+    "the tasks running then; a later request is new work, so dispatch it as usual.\n"
+    "Never refuse, offer options, or ask the user to turn Parallel Chat off: anything needing tools goes to a "
+    "worker.\n"
+    "Here a message wrapped in [OUT-OF-BAND USER MESSAGE] is a new message from the user, not a correction of "
+    "what you were doing: pick its own move like any other (it is often a new task) and reply to it too.\n"
+    "Unsure between 2 and 3: choose 3 and name the task. Never wait for, poll or re-check a worker; end your "
+    "turn after the one-line reply.\n"
+    "When a worker's result arrives, give it to the user in full, saying which request it answers. Do not open "
+    "or re-check its files. Copy every MEDIA:/path line and link exactly, each on its own line.\n"
+    "A worker reported as interrupted was stopped, by the user or by you when switching: never restart it. "
+    "Say so in one line with any useful partial result."
 )
 
 WORKER_NOTE = (
@@ -131,7 +145,7 @@ def _ro(db):
 
 def _find_session(sid):
     hit = _owner_cache.get(sid)
-    if hit and (hit[0] or time.time() - hit[3] < 30):
+    if hit and (hit[0] or time.time() - hit[3] < 3):
         return hit[:3]
     found = (None, "", False)
     for name, db in _db_paths():
@@ -256,12 +270,162 @@ def _with_context(task, chat):
     return task
 
 
+def _main_chat(session_id, platform=""):
+    """The profile of a person's main chat with the switch on, else None (workers, cron, other bots...)."""
+    if not session_id or _is_child():
+        return None
+    if str(platform or "").lower() in NON_CHAT_SOURCES:
+        return None
+    profile, source, child = _find_session(session_id)
+    if not profile or child or source in NON_CHAT_SOURCES or not is_on(profile):
+        return None
+    return profile
+
+
+def running_tasks(session_id):
+    """Top-level workers this chat started that are still running (Hermes' in-process subagent registry)."""
+    try:
+        from tools import delegate_tool_registry as reg
+    except Exception:
+        return []
+    try:
+        with reg._active_subagents_lock:
+            records = list(reg._active_subagents.values())
+    except Exception:
+        return []
+    out = []
+    for r in records:
+        if str(r.get("owner_agent_session_id") or "") != str(session_id):
+            continue
+        if r.get("parent_id") or (r.get("depth") or 0) > 0:
+            continue
+        if r.get("status") not in (None, "running", "queued"):
+            continue
+        out.append(r)
+    out.sort(key=lambda r: r.get("started_at") or 0)
+    return out
+
+
+def _age(started):
+    if not isinstance(started, (int, float)):
+        return "?"
+    sec = max(0, int(time.time() - started))
+    return f"{sec // 60}m {sec % 60:02d}s" if sec >= 60 else f"{sec}s"
+
+
+def running_note(session_id):
+    tasks = running_tasks(session_id)
+    if not tasks:
+        return ""
+    lines = ["[Parallel Chat: tasks running in this chat right now]"]
+    for i, r in enumerate(tasks, 1):
+        goal = " ".join(str(r.get("goal") or "").split())
+        if len(goal) > 220:
+            goal = goal[:220] + " …"
+        steps = r.get("tool_count") or 0
+        last = f", last: {r['last_tool']}" if r.get("last_tool") else ""
+        lines.append(f"{i}. subagent_id={r.get('subagent_id')} ({_age(r.get('started_at'))}, {steps} steps{last}): {goal}")
+    lines.append("Pick the move for the message above: answer, new task, steer one of these, stop and replace, "
+                 "or stop.")
+    return "\n".join(lines)
+
+
+# ---------------- pre_llm_call hook: what is running, attached to each turn ----------------
+
+def pre_llm_call(session_id="", platform="", **_):
+    try:
+        if not _main_chat(session_id, platform):
+            return None
+        note = running_note(session_id)
+        return {"context": note} if note else None
+    except Exception as exc:
+        log.warning("parallel-chat: pre_llm_call skipped: %s", exc)
+        return None
+
+
+# ---------------- post_llm_call hook: no message sent mid-turn gets lost ----------------
+# A message sent while the bot is busy reaches the running turn as an out-of-band row (busy mode "steer").
+# Models often fold it into what they were doing instead of giving it its own move. When such a row got no
+# tool call after it, it is handed back to Hermes, which runs it as its own turn right after this one.
+
+STEER_OPEN = "[OUT-OF-BAND USER MESSAGE"
+STEER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+_redelivered = {}   # session_id -> {text: at}
+
+
+def _steer_text(msg):
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return None
+    text = _text_of(msg.get("content"))
+    if msg.get("display_kind") != "steer" and STEER_OPEN not in text[:200]:
+        return None
+    if STEER_OPEN in text:
+        text = text.split("]", 1)[1] if "]" in text.split(STEER_OPEN, 1)[1] else text
+    return text.replace(STEER_CLOSE, "").strip() or None
+
+
+def unhandled_steers(messages):
+    """Out-of-band user messages of the current turn that no tool call followed."""
+    msgs = list(messages or [])
+    start = 0
+    for i in range(len(msgs) - 1, -1, -1):   # the turn starts at its last ordinary user message
+        m = msgs[i]
+        if isinstance(m, dict) and m.get("role") == "user" and _steer_text(m) is None:
+            start = i
+            break
+    out = []
+    for i in range(start + 1, len(msgs)):
+        text = _steer_text(msgs[i])
+        if not text:
+            continue
+        acted = any(isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
+                    for m in msgs[i + 1:])
+        if not acted:
+            out.append(text)
+    return out
+
+
+def _live_agent(session_id):
+    try:
+        from tui_gateway import server as tui
+        for sess in list(getattr(tui, "_sessions", {}).values()):
+            agent = sess.get("agent") if isinstance(sess, dict) else None
+            if agent is not None and str(getattr(agent, "session_id", "")) == str(session_id):
+                return agent
+    except Exception:
+        pass
+    return None
+
+
+def post_llm_call(session_id="", conversation_history=None, platform="", **_):
+    try:
+        if not _main_chat(session_id, platform):
+            return None
+        texts = unhandled_steers(conversation_history)
+        if not texts:
+            return None
+        agent = _live_agent(session_id)
+        if agent is None or not hasattr(agent, "steer"):
+            return None
+        seen = _redelivered.setdefault(session_id, {})
+        now = time.time()
+        for k in [k for k, at in seen.items() if now - at > 900]:
+            seen.pop(k, None)
+        for text in texts:
+            if text in seen:
+                continue
+            if agent.steer(text):   # left pending at turn end, so Hermes runs it as the next turn
+                seen[text] = now
+                log.info("parallel-chat: re-sent a mid-turn message as its own turn in %s", session_id)
+    except Exception as exc:
+        log.warning("parallel-chat: post_llm_call skipped: %s", exc)
+    return None
+
+
 def pre_tool_call(tool_name=None, args=None, session_id="", **_):
     try:
-        if not session_id or _is_child():
-            return None
-        profile, source, child = _find_session(session_id)
-        if not profile or child or source in NON_CHAT_SOURCES or not is_on(profile):
+        profile = _main_chat(session_id)
+        if not profile:
             return None
         args = args if isinstance(args, dict) else {}
         if tool_name == "delegate_task":
@@ -299,3 +463,5 @@ def register(ctx):
         cap = 2000
     ctx.register_system_prompt_section(SECTION_ID, section, position="after_memory", max_chars=min(2000, cap))
     ctx.register_hook("pre_tool_call", pre_tool_call)
+    ctx.register_hook("pre_llm_call", pre_llm_call)
+    ctx.register_hook("post_llm_call", post_llm_call)

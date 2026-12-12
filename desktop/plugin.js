@@ -12,7 +12,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { useEffect, useState } from 'react'
 
 const ID = 'parallel-chat'
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
 let CTX = null
 
 const enabledAtom = atom({})      // profile -> { on, strict, at, settings }
@@ -56,6 +56,10 @@ async function profileOn(profile) {
   try {
     const s = await api(`/state?profile=${encodeURIComponent(profile)}&p=${encodeURIComponent(profile)}`)
     enabledAtom.set({ ...enabledAtom.get(), [profile]: { on: !!s.on, strict: s.strict !== false, at: Date.now(), settings: s.settings } })
+    // On under an older plugin version: apply this version's settings to the bot, so new chats start right.
+    if (s.on && s.settings && s.settings['display.busy_input_mode'] !== BUSY_MODE) {
+      try { await setProfileOn(profile, true) } catch { /* the next check retries */ }
+    }
     return !!s.on
   } catch { return cur?.on || false }
 }
@@ -115,8 +119,10 @@ async function stopAll(sid) {
 }
 
 // A chat keeps the busy mode it was created with. Chats from before the switch was turned on are moved to
-// "queue" here (a message sent while the bot shows a result then waits for it instead of interrupting it);
-// the composer reads the mode when a chat opens, so such a chat picks it up after one reopen.
+// "steer" here (a message sent while the bot is busy reaches it at once inside the running turn, and never
+// hard-interrupts it, which would also stop the background workers); the composer reads the mode when a
+// chat opens, so such a chat picks it up after one reopen.
+const BUSY_MODE = 'steer'
 const modeChecked = new Map()      // sid -> 'ok' | 'fixed' | 'checking' | retry-after timestamp
 let reopenLeft = null
 // The reopen notice clears once the user has left that chat and come back to it.
@@ -124,14 +130,14 @@ function noteFocus() {
   try { const cur = host.state.focusedSessionId.get(), r = reopenAtom.get(); if (r && cur !== r) reopenLeft = r; else if (r && cur === r && reopenLeft === r) { reopenAtom.set(null); reopenLeft = null } } catch { /* noop */ }
 }
 const reopenAtom = atom(null)      // sid that needs one reopen
-async function ensureQueueMode(sid, profile) {
+async function ensureBusyMode(sid, profile) {
   const seen = modeChecked.get(sid)
   if (typeof seen === 'string' || (typeof seen === 'number' && Date.now() < seen)) return
   modeChecked.set(sid, 'checking')
   try {
     const r = await host.request('config.get', { key: 'busy', session_id: sid, profile })
-    if (r?.value === 'queue') { modeChecked.set(sid, 'ok'); return }
-    await host.request('config.set', { key: 'busy', value: 'queue', session_id: sid, profile })
+    if (r?.value === BUSY_MODE) { modeChecked.set(sid, 'ok'); return }
+    await host.request('config.set', { key: 'busy', value: BUSY_MODE, session_id: sid, profile })
     modeChecked.set(sid, 'fixed'); reopenAtom.set(sid)
   } catch { modeChecked.set(sid, Date.now() + 60000) }
 }
@@ -141,7 +147,7 @@ async function tick() {
   let sid, profile
   try { sid = host.state.focusedSessionId.get(); profile = focusedProfile() } catch { return }
   if (!profile || !sid || modeChecked.has(sid)) return
-  if (await profileOn(profile)) await ensureQueueMode(sid, profile)
+  if (await profileOn(profile)) await ensureBusyMode(sid, profile)
 }
 
 // ---------------- composer middleware: only the stop word ----------------
