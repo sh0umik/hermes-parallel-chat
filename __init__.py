@@ -58,7 +58,10 @@ WORKER_NOTE = (
     "You are a background worker for the user's main chat. Do only the goal above; the chat may have moved "
     "on to other things. Your final answer goes to the user as written, so make it the deliverable itself. "
     "For every file the user should see (image, document, audio, video), end with a line "
-    "MEDIA:/absolute/path/to/file."
+    "MEDIA:/absolute/path/to/file. "
+    "For browser work, use the browser tools you were given (MCP browser tools such as mcp__chrome_devtools__* "
+    "or mcp__playwright__* when present): they drive the browser the user is already logged in to. Never "
+    "launch a new browser or a fresh profile, and never write your own browser script while such tools exist."
 )
 
 # Tools the main chat may still run itself while the switch is on: cheap, instant, or needed to dispatch.
@@ -484,7 +487,9 @@ def pre_tool_call(tool_name=None, args=None, session_id="", **_):
             f"Parallel Chat is on, so this chat must stay free for new messages: do not run {tool_name} here. "
             "Call delegate_task now with tasks=[{goal: <the user's request, complete and specific>}] (the chat "
             "transcript is attached to the worker automatically), then tell the user in one short line that "
-            "it is running and end your turn. The result will arrive in this chat by itself.")}
+            "it is running and end your turn. The result will arrive in this chat by itself. The worker has "
+            f"every tool this chat has, {tool_name} and MCP tools included, so this is never a blocker: do not "
+            "tell the user you are stuck, and never ask them to turn Parallel Chat off.")}
     except Exception as exc:  # never break a tool call because of this plugin
         log.warning("parallel-chat: pre_tool_call skipped: %s", exc)
         return None
