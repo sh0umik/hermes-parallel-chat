@@ -196,25 +196,59 @@ def _text_of(content):
     return str(content)
 
 
+def _is_stop_call(tool_calls):
+    """True when an assistant message's tool calls include delegate_task action=stop."""
+    try:
+        calls = json.loads(tool_calls) if isinstance(tool_calls, str) else tool_calls
+    except Exception:
+        return False
+    for call in calls or []:
+        fn = (call or {}).get("function") or {}
+        if fn.get("name") != "delegate_task":
+            continue
+        try:
+            args = fn.get("arguments")
+            args = json.loads(args) if isinstance(args, str) else (args or {})
+        except Exception:
+            continue
+        if args.get("action") == "stop":
+            return True
+    return False
+
+
 def _last_user_is_interrupt_notice(profile, sid):
-    """True when this turn was started by Hermes' "worker interrupted" notice and the user has not written
-    since: the user stopped that work, so it must not be dispatched again."""
+    """True when this turn was started by Hermes' "worker interrupted" notice and the user has not asked for
+    anything since the stop: the user stopped that work, so it must not be dispatched again.
+    A message the user wrote after the bot's stop call (including one sent mid-turn) is a new request."""
     home = _profile_home(profile)
     if home is None:
         return False
     try:
         with _ro(home / "state.db") as c:
             cols = {r[1] for r in c.execute("PRAGMA table_info(messages)")}
-            extra = ", display_metadata" if "display_metadata" in cols else ", ''"
+            meta = "display_metadata" if "display_metadata" in cols else "''"
+            calls = "tool_calls" if "tool_calls" in cols else "''"
             active = " AND active = 1" if "active" in cols else ""
-            row = c.execute(f"SELECT content{extra} FROM messages WHERE session_id = ?{active} AND role = 'user' "
-                            "ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+            rows = c.execute(f"SELECT role, content, {meta}, {calls} FROM messages WHERE session_id = ?{active} "
+                             "AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT 60", (sid,)).fetchall()
     except Exception:
         return False
-    if not row:
+
+    def notice(row):
+        head = (_text_of(row[1])[:400] + " " + str(row[2] or "")[:600]).lower()
+        return "async delegation" in head
+
+    users = [i for i, r in enumerate(rows) if r[0] == "user"]   # newest first
+    if not users:
         return False
-    head = (_text_of(row[0])[:400] + " " + str(row[1] or "")[:600]).lower()
-    return "async delegation" in head and "interrupt" in head
+    last = rows[users[0]]
+    if not (notice(last) and "interrupt" in (_text_of(last[1])[:400] + str(last[2] or "")[:600]).lower()):
+        return False
+    stop = next((i for i, r in enumerate(rows) if r[0] == "assistant" and _is_stop_call(r[3])), None)
+    if stop is None:          # stopped from the UI: the user's last message came before the stop
+        return True
+    asked = next((i for i in users if not notice(rows[i])), None)
+    return asked is None or asked > stop   # newest-first index: larger means older than the stop
 
 
 def transcript(profile, sid, limit=TRANSCRIPT_MAX):

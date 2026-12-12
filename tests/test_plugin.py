@@ -126,10 +126,11 @@ def _chat_db(home, sid="local-main", source="desktop", model_config="{}", messag
     con = sqlite3.connect(home / "state.db")
     con.execute("create table if not exists sessions (id text, source text, model_config text)")
     con.execute("create table if not exists messages (id integer primary key, session_id text, role text, "
-                "content text, active integer default 1, display_metadata text)")
+                "content text, active integer default 1, display_metadata text, tool_calls text)")
     con.execute("insert into sessions values (?, ?, ?)", (sid, source, model_config))
-    for role, content in messages:
-        con.execute("insert into messages (session_id, role, content) values (?, ?, ?)", (sid, role, content))
+    for role, content, *calls in messages:
+        con.execute("insert into messages (session_id, role, content, tool_calls) values (?, ?, ?, ?)",
+                    (sid, role, content, calls[0] if calls else None))
     con.commit(); con.close()
 
 
@@ -194,6 +195,17 @@ def test_stopped_work_is_not_restarted(hooks_on):
     _chat_db(home, sid="local-b", messages=[("user", notice), ("assistant", "Stopped."), ("user", "ok, now do it again please")])
     r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "write a report"}]}, session_id="local-b")
     assert r["action"] == "modify"
+    # "wait a bit" -> bot stops the worker -> user sends new work mid-turn -> the interrupt notice arrives:
+    # the new request must still be dispatched; with nothing new after the stop it stays blocked.
+    stop = json.dumps([{"function": {"name": "delegate_task", "arguments": '{"action": "stop", "subagent_id": "sa-1"}'}}])
+    steer = "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\ngo to the shop and finish setup\n[/OUT-OF-BAND USER MESSAGE]"
+    _chat_db(home, sid="local-c", messages=[("user", "wait a bit"), ("assistant", "Pausing.", stop),
+                                            ("user", steer), ("assistant", "Stopped. Waiting."), ("user", notice)])
+    r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "finish shop setup"}]}, session_id="local-c")
+    assert r["action"] == "modify"
+    _chat_db(home, sid="local-d", messages=[("user", "stop"), ("assistant", "Stopped.", stop), ("user", notice)])
+    r = hooks.pre_tool_call(tool_name="delegate_task", args={"tasks": [{"goal": "write a report"}]}, session_id="local-d")
+    assert r["action"] == "block"
 
 
 def _fake_registry(monkeypatch, records):
