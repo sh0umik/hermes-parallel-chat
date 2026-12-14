@@ -68,8 +68,10 @@ If [Capability Monitor](https://github.com/sh0umik/hermes-capability-monitor) 0.
 
 ## Limits
 
+- **Bots that share one logged-in browser:** turn off "Always hand off" for them. Two workers can't drive the same browser at once, and the bot can then use its browser tools in the chat itself.
+- **The model matters.** The bot decides whether a message is a follow-up or a new task. Gemini 3.8 Flash did this well in testing; a small free model often ignored the rules.
 - **Results that arrive back to back fold together.** Hermes Desktop treats background results as part of the reply to your last message. Each result shows as the newest reply when it arrives; if a second one lands before you write again, the first moves into the "Worked for …" fold above it (one click to open). This is Hermes' own layout and a plugin can't change it.
-- **The model has to follow the rule.** With "always hand off" on, the bot can't do heavy work itself, but it still decides how to word the task. Faster models dispatch faster: in our test (Gemini 3.8 Flash, medium reasoning) the bot took 15–30 seconds to dispatch, and a message sent meanwhile waited in the queue.
+- **The model has to follow the rule.** With "always hand off" on, the bot can't do heavy work itself, but it still decides how to word the task. Faster models dispatch faster: in our test (Gemini 3.8 Flash, medium reasoning) the bot took 15–30 seconds to dispatch. A message sent meanwhile goes into that same turn.
 - **Image generation needs an image backend.** The plugin passes images through; it doesn't generate them. Set up an `image_gen` provider in Hermes (FAL, OpenAI, Nous subscription, …) for "make a logo" to produce a picture. Without one, workers can still make SVG files.
 - **Desktop and web panel for `stop` and the indicator.** On Telegram, Discord and other gateways the rule and hook also apply, and Hermes posts background results back into that chat (tested on the desktop only), but `stop` is just a message to the bot.
 - **New chats only.** Chats started before the switch was on keep their old system prompt. Start a new chat after turning it on.
